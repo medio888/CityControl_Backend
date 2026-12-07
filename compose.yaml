@@ -1,0 +1,44 @@
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    container_name: citycontrol-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-citycontrol}
+      POSTGRES_USER: ${DB_USER:-citycontrol}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-citycontrol}
+    ports:
+      - "5432:5432"
+    volumes:
+      - citycontrol_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-citycontrol} -d ${DB_NAME:-citycontrol}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: citycontrol-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+      - citycontrol_media:/app/media
+      - citycontrol_static:/app/staticfiles
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  citycontrol_postgres_data:
+  citycontrol_media:
+  citycontrol_static:
