@@ -3,7 +3,7 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-ignore = ["RUF012"]
+ignore = ["RUF012", "EXE002"]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings"
