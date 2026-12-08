@@ -1,0 +1,168 @@
+﻿from drf_spectacular.utils import extend_schema, inline_serializer
+from rest_framework import serializers, status
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework_simplejwt.views import TokenRefreshView
+
+from apps.accounts.serializers import (
+    CustomTokenRefreshSerializer,
+    LoginSerializer,
+    RegistrationSerializer,
+    ResendCodeSerializer,
+    UserSerializer,
+    VerifyEmailSerializer,
+)
+
+
+class RegisterView(APIView):
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=RegistrationSerializer,
+        responses={
+            201: inline_serializer(
+                name="RegistrationResponse",
+                fields={
+                    "message": serializers.CharField(),
+                    "user": UserSerializer(),
+                },
+            ),
+        },
+        tags=["Authentication"],
+        summary="Register a new resident",
+    )
+    def post(self, request):
+        serializer = RegistrationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+
+        return Response(
+            {
+                "message": (
+                    "Registration successful. "
+                    "Check your email for the verification code."
+                ),
+                "user": UserSerializer(user).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class VerifyEmailView(APIView):
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=VerifyEmailSerializer,
+        responses={
+            200: inline_serializer(
+                name="VerifyEmailResponse",
+                fields={
+                    "message": serializers.CharField(),
+                },
+            ),
+        },
+        tags=["Authentication"],
+        summary="Verify email address",
+    )
+    def post(self, request):
+        serializer = VerifyEmailSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        return Response(
+            {"message": "Email successfully verified."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ResendCodeView(APIView):
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=ResendCodeSerializer,
+        responses={
+            200: inline_serializer(
+                name="ResendCodeResponse",
+                fields={
+                    "message": serializers.CharField(),
+                },
+            ),
+        },
+        tags=["Authentication"],
+        summary="Resend email verification code",
+    )
+    def post(self, request):
+        serializer = ResendCodeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(
+            {"message": "Verification code sent."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class LoginView(APIView):
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        request=LoginSerializer,
+        responses={
+            200: inline_serializer(
+                name="LoginResponse",
+                fields={
+                    "refresh": serializers.CharField(),
+                    "access": serializers.CharField(),
+                    "user": UserSerializer(),
+                },
+            ),
+            400: inline_serializer(
+                name="LoginErrorResponse",
+                fields={
+                    "detail": serializers.CharField(),
+                },
+            ),
+            403: inline_serializer(
+                name="EmailNotVerifiedResponse",
+                fields={
+                    "detail": serializers.CharField(),
+                    "code": serializers.CharField(),
+                },
+            ),
+        },
+        tags=["Authentication"],
+        summary="Authenticate user",
+    )
+    def post(self, request):
+        serializer = LoginSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+
+        if not serializer.is_valid():
+            if serializer.errors.get("code") == ["email_not_verified"]:
+                return Response(
+                    serializer.errors,
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            return Response(
+                serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "refresh": serializer.validated_data["refresh"],
+                "access": serializer.validated_data["access"],
+                "user": UserSerializer(
+                    serializer.validated_data["user"]
+                ).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CustomTokenRefreshView(TokenRefreshView):
+    permission_classes = [AllowAny]
+    serializer_class = CustomTokenRefreshSerializer
