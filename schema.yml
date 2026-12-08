@@ -114,6 +114,9 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/Attachment'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Attachment'
         required: true
       security:
       - jwtAuth: []
@@ -145,79 +148,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/Attachment'
           description: ''
-    put:
-      operationId: api_v1_attachments_update
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        description: A unique integer value identifying this attachment.
-        required: true
-      tags:
-      - api
-      requestBody:
-        content:
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/Attachment'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/Attachment'
-        required: true
-      security:
-      - jwtAuth: []
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Attachment'
-          description: ''
-    patch:
-      operationId: api_v1_attachments_partial_update
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        description: A unique integer value identifying this attachment.
-        required: true
-      tags:
-      - api
-      requestBody:
-        content:
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/PatchedAttachment'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/PatchedAttachment'
-      security:
-      - jwtAuth: []
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Attachment'
-          description: ''
-    delete:
-      operationId: api_v1_attachments_destroy
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        description: A unique integer value identifying this attachment.
-        required: true
-      tags:
-      - api
-      security:
-      - jwtAuth: []
-      responses:
-        '204':
-          description: No response body
   /api/v1/auth/login/:
     post:
       operationId: api_v1_auth_login_create
@@ -1846,39 +1776,6 @@ components:
       - created_at
       - id
       - name
-    PatchedAttachment:
-      type: object
-      properties:
-        id:
-          type: integer
-          readOnly: true
-        report:
-          type: integer
-        uploaded_by:
-          type: integer
-          readOnly: true
-        uploaded_by_email:
-          type: string
-          format: email
-          readOnly: true
-        file:
-          type: string
-          format: uri
-        original_name:
-          type: string
-          readOnly: true
-        content_type:
-          type: string
-          readOnly: true
-        size_bytes:
-          type: integer
-          readOnly: true
-        is_internal:
-          type: boolean
-        created_at:
-          type: string
-          format: date-time
-          readOnly: true
     PatchedCategory:
       type: object
       properties:
