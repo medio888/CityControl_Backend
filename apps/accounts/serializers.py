@@ -1,4 +1,6 @@
 ﻿from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -7,6 +9,11 @@ from apps.accounts.models import UserRole
 from apps.accounts.services.email_verification import (
     send_verification_code,
     verify_email_code,
+)
+from apps.accounts.services.password_reset import (
+    confirm_password_reset,
+    send_password_reset_code,
+    verify_password_reset_code,
 )
 
 User = get_user_model()
@@ -159,6 +166,110 @@ class LoginSerializer(serializers.Serializer):
         attrs["access"] = str(refresh.access_token)
 
         return attrs
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+    def create(self, validated_data):
+        email = validated_data["email"].strip().lower()
+
+        user = User.objects.filter(
+            email__iexact=email,
+            is_email_verified=True,
+            is_active=True,
+        ).first()
+
+        if user:
+            try:
+                send_password_reset_code(user)
+            except ValueError:
+                pass
+
+        return {}
+
+
+class PasswordResetVerifySerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    code = serializers.CharField(min_length=6, max_length=6)
+
+    def validate(self, attrs):
+        email = attrs["email"].strip().lower()
+
+        user = User.objects.filter(
+            email__iexact=email,
+            is_email_verified=True,
+            is_active=True,
+        ).first()
+
+        if user is None:
+            raise serializers.ValidationError(
+                {"detail": "Invalid or expired verification code."}
+            )
+
+        try:
+            reset_token = verify_password_reset_code(user, attrs["code"])
+        except ValueError:
+            raise serializers.ValidationError(
+                {"detail": "Invalid or expired verification code."}
+            )
+
+        attrs["user"] = user
+        attrs["reset_token"] = reset_token
+        return attrs
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    reset_token = serializers.CharField(
+        write_only=True,
+        min_length=20,
+        max_length=128,
+        trim_whitespace=False,
+    )
+    new_password = serializers.CharField(
+        write_only=True,
+        min_length=8,
+        style={"input_type": "password"},
+    )
+
+    def validate(self, attrs):
+        email = attrs["email"].strip().lower()
+
+        user = User.objects.filter(
+            email__iexact=email,
+            is_email_verified=True,
+            is_active=True,
+        ).first()
+
+        if user is None:
+            raise serializers.ValidationError(
+                {"detail": "Invalid password reset request."}
+            )
+
+        try:
+            validate_password(attrs["new_password"], user=user)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(
+                {"new_password": list(exc.messages)}
+            )
+
+        attrs["user"] = user
+        return attrs
+
+    def save(self, **kwargs):
+        try:
+            confirm_password_reset(
+                self.validated_data["user"],
+                self.validated_data["reset_token"],
+                self.validated_data["new_password"],
+            )
+        except ValueError:
+            raise serializers.ValidationError(
+                {"detail": "Invalid or expired password reset request."}
+            )
+
+        return self.validated_data["user"]
 
 
 class CustomTokenRefreshSerializer(TokenRefreshSerializer):

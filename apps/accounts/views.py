@@ -1,5 +1,4 @@
-﻿
-import logging
+﻿import logging
 
 from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import serializers, status
@@ -11,10 +10,22 @@ from rest_framework_simplejwt.views import TokenRefreshView
 from apps.accounts.serializers import (
     CustomTokenRefreshSerializer,
     LoginSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetRequestSerializer,
+    PasswordResetVerifySerializer,
     RegistrationSerializer,
     ResendCodeSerializer,
     UserSerializer,
     VerifyEmailSerializer,
+)
+from apps.accounts.throttles import (
+    EmailVerificationThrottle,
+    LoginThrottle,
+    PasswordResetConfirmThrottle,
+    PasswordResetRequestThrottle,
+    PasswordResetVerifyThrottle,
+    RegistrationThrottle,
+    ResendCodeThrottle,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,18 +33,11 @@ logger = logging.getLogger(__name__)
 
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [RegistrationThrottle]
 
     @extend_schema(
         request=RegistrationSerializer,
-        responses={
-            201: inline_serializer(
-                name="RegistrationResponse",
-                fields={
-                    "message": serializers.CharField(),
-                    "user": UserSerializer(),
-                },
-            ),
-        },
+        responses={201: UserSerializer},
         tags=["Authentication"],
         summary="Register a new resident",
     )
@@ -44,9 +48,7 @@ class RegisterView(APIView):
         try:
             user = serializer.save()
         except Exception:
-            logger.exception(
-                "Registration failed while creating user or sending verification email."
-            )
+            logger.exception("Registration failed.")
             return Response(
                 {"detail": "Registration failed. Please try again later."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -66,6 +68,7 @@ class RegisterView(APIView):
 
 class VerifyEmailView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [EmailVerificationThrottle]
 
     @extend_schema(
         request=VerifyEmailSerializer,
@@ -73,7 +76,7 @@ class VerifyEmailView(APIView):
             200: inline_serializer(
                 name="VerifyEmailResponse",
                 fields={"message": serializers.CharField()},
-            ),
+            )
         },
         tags=["Authentication"],
         summary="Verify email address",
@@ -90,6 +93,7 @@ class VerifyEmailView(APIView):
 
 class ResendCodeView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ResendCodeThrottle]
 
     @extend_schema(
         request=ResendCodeSerializer,
@@ -97,7 +101,7 @@ class ResendCodeView(APIView):
             200: inline_serializer(
                 name="ResendCodeResponse",
                 fields={"message": serializers.CharField()},
-            ),
+            )
         },
         tags=["Authentication"],
         summary="Resend email verification code",
@@ -115,30 +119,10 @@ class ResendCodeView(APIView):
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [LoginThrottle]
 
     @extend_schema(
         request=LoginSerializer,
-        responses={
-            200: inline_serializer(
-                name="LoginResponse",
-                fields={
-                    "refresh": serializers.CharField(),
-                    "access": serializers.CharField(),
-                    "user": UserSerializer(),
-                },
-            ),
-            400: inline_serializer(
-                name="LoginErrorResponse",
-                fields={"detail": serializers.CharField()},
-            ),
-            403: inline_serializer(
-                name="EmailNotVerifiedResponse",
-                fields={
-                    "detail": serializers.CharField(),
-                    "code": serializers.CharField(),
-                },
-            ),
-        },
         tags=["Authentication"],
         summary="Authenticate user",
     )
@@ -168,6 +152,94 @@ class LoginView(APIView):
                     serializer.validated_data["user"]
                 ).data,
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetRequestView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [PasswordResetRequestThrottle]
+
+    @extend_schema(
+        request=PasswordResetRequestSerializer,
+        responses={
+            200: inline_serializer(
+                name="PasswordResetRequestResponse",
+                fields={"message": serializers.CharField()},
+            )
+        },
+        tags=["Authentication"],
+        summary="Request password reset code",
+    )
+    def post(self, request):
+        serializer = PasswordResetRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(
+            {
+                "message": (
+                    "If an eligible account exists, "
+                    "a recovery code will be sent."
+                )
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetVerifyView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [PasswordResetVerifyThrottle]
+
+    @extend_schema(
+        request=PasswordResetVerifySerializer,
+        responses={
+            200: inline_serializer(
+                name="PasswordResetVerifyResponse",
+                fields={
+                    "message": serializers.CharField(),
+                    "reset_token": serializers.CharField(),
+                },
+            )
+        },
+        tags=["Authentication"],
+        summary="Verify password reset code",
+    )
+    def post(self, request):
+        serializer = PasswordResetVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        return Response(
+            {
+                "message": "Recovery code verified.",
+                "reset_token": serializer.validated_data["reset_token"],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [PasswordResetConfirmThrottle]
+
+    @extend_schema(
+        request=PasswordResetConfirmSerializer,
+        responses={
+            200: inline_serializer(
+                name="PasswordResetConfirmResponse",
+                fields={"message": serializers.CharField()},
+            )
+        },
+        tags=["Authentication"],
+        summary="Confirm password reset",
+    )
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(
+            {"message": "Password successfully changed."},
             status=status.HTTP_200_OK,
         )
 

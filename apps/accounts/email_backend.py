@@ -1,13 +1,28 @@
-import json
+﻿import json
+import logging
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from django.conf import settings
 from django.core.mail.backends.base import BaseEmailBackend
 
+logger = logging.getLogger(__name__)
+
 
 class ResendEmailBackend(BaseEmailBackend):
     API_URL = "https://api.resend.com/emails"
+
+    def _handle_error(self, error):
+        if self.fail_silently:
+            logger.warning(
+                "Resend email delivery failed: %s",
+                error.__class__.__name__,
+            )
+            return
+
+        raise RuntimeError(
+            "Email delivery failed. Please try again later."
+        ) from error
 
     def send_messages(self, email_messages):
         if not email_messages:
@@ -16,7 +31,10 @@ class ResendEmailBackend(BaseEmailBackend):
         api_key = settings.RESEND_API_KEY
 
         if not api_key:
-            raise RuntimeError("RESEND_API_KEY is not configured.")
+            self._handle_error(
+                RuntimeError("RESEND_API_KEY is not configured.")
+            )
+            return 0
 
         sent_count = 0
 
@@ -63,17 +81,9 @@ class ResendEmailBackend(BaseEmailBackend):
                     sent_count += 1
 
             except HTTPError as error:
-                error_body = error.read().decode(
-                    "utf-8",
-                    errors="replace",
-                )
-                raise RuntimeError(
-                    f"Resend API returned HTTP {error.code}: {error_body}"
-                ) from error
+                self._handle_error(error)
 
-            except URLError as error:
-                raise RuntimeError(
-                    f"Could not connect to Resend API: {error.reason}"
-                ) from error
+            except (URLError, TimeoutError, OSError) as error:
+                self._handle_error(error)
 
         return sent_count
