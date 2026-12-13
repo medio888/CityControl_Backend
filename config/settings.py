@@ -265,7 +265,7 @@ EMAIL_BACKEND = env(
     default=(
         "django.core.mail.backends.console.EmailBackend"
         if DEBUG
-        else "django.core.mail.backends.smtp.EmailBackend"
+        else "apps.accounts.email_backend.ResendEmailBackend"
     ),
 )
 
@@ -273,6 +273,8 @@ DEFAULT_FROM_EMAIL = env(
     "DEFAULT_FROM_EMAIL",
     default="noreply@citycontrol.kg",
 )
+
+RESEND_API_KEY = env("RESEND_API_KEY", default="")
 
 EMAIL_HOST = env("EMAIL_HOST", default="")
 EMAIL_PORT = env.int("EMAIL_PORT", default=587)
