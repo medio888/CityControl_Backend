@@ -1,4 +1,7 @@
-﻿from drf_spectacular.utils import extend_schema, inline_serializer
+﻿
+import logging
+
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -13,6 +16,8 @@ from apps.accounts.serializers import (
     UserSerializer,
     VerifyEmailSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class RegisterView(APIView):
@@ -35,7 +40,17 @@ class RegisterView(APIView):
     def post(self, request):
         serializer = RegistrationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
+
+        try:
+            user = serializer.save()
+        except Exception:
+            logger.exception(
+                "Registration failed while creating user or sending verification email."
+            )
+            return Response(
+                {"detail": "Registration failed. Please try again later."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
         return Response(
             {
@@ -57,9 +72,7 @@ class VerifyEmailView(APIView):
         responses={
             200: inline_serializer(
                 name="VerifyEmailResponse",
-                fields={
-                    "message": serializers.CharField(),
-                },
+                fields={"message": serializers.CharField()},
             ),
         },
         tags=["Authentication"],
@@ -83,9 +96,7 @@ class ResendCodeView(APIView):
         responses={
             200: inline_serializer(
                 name="ResendCodeResponse",
-                fields={
-                    "message": serializers.CharField(),
-                },
+                fields={"message": serializers.CharField()},
             ),
         },
         tags=["Authentication"],
@@ -118,9 +129,7 @@ class LoginView(APIView):
             ),
             400: inline_serializer(
                 name="LoginErrorResponse",
-                fields={
-                    "detail": serializers.CharField(),
-                },
+                fields={"detail": serializers.CharField()},
             ),
             403: inline_serializer(
                 name="EmailNotVerifiedResponse",
