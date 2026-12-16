@@ -1,4 +1,4 @@
-import uuid
+﻿import uuid
 
 from django.conf import settings
 from django.db import models
@@ -107,8 +107,32 @@ class Report(models.Model):
     def is_overdue(self) -> bool:
         if not self.due_at:
             return False
-        if self.status in (ReportStatus.RESOLVED, ReportStatus.REJECTED, ReportStatus.CLOSED):
-            return bool(self.resolved_at and self.resolved_at > self.due_at)
+
+        terminal_statuses = (
+            ReportStatus.RESOLVED,
+            ReportStatus.REJECTED,
+        )
+
+        if self.status in (
+            ReportStatus.RESOLVED,
+            ReportStatus.REJECTED,
+            ReportStatus.CLOSED,
+        ):
+            completion_time = (
+                self.status_history.filter(
+                    to_status__in=terminal_statuses,
+                )
+                .order_by("created_at")
+                .values_list("created_at", flat=True)
+                .first()
+            )
+
+            if completion_time is None:
+                completion_time = self.resolved_at or self.closed_at
+
+            if completion_time is not None:
+                return completion_time > self.due_at
+
         return timezone.now() > self.due_at
 
     def __str__(self):

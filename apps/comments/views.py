@@ -1,12 +1,17 @@
-﻿
-from django.db.models import Q
+﻿from django.db import transaction
 from rest_framework import viewsets
 from rest_framework.exceptions import PermissionDenied
 
+from apps.analytics.services import log_audit_event
 from apps.comments.models import Comment
 from apps.comments.serializers import CommentSerializer
 from apps.notifications.services import create_notification
 from common.permissions import IsVerifiedResidentOrStaff
+from common.services.report_access import (
+    can_access_report,
+    get_visible_reports_queryset,
+    is_admin_user,
+)
 
 
 class CommentViewSet(viewsets.ModelViewSet):
@@ -20,45 +25,25 @@ class CommentViewSet(viewsets.ModelViewSet):
             return Comment.objects.none()
 
         user = self.request.user
-        qs = Comment.objects.select_related("report", "author")
 
-        if (
-            user.role == "ADMIN"
-            or user.is_superuser
-            or getattr(user, "is_supervisor", False)
-        ):
-            return qs
+        reports = get_visible_reports_queryset(user)
 
-        if user.role == "STAFF":
-            department_ids = user.memberships.values_list(
-                "department_id",
-                flat=True,
-            )
-
-            return qs.filter(
-                Q(report__department_id__in=department_ids)
-                | Q(report__assignee=user)
-            ).distinct()
+        queryset = Comment.objects.select_related(
+            "report",
+            "author",
+        ).filter(
+            report__in=reports,
+        )
 
         if user.role == "RESIDENT":
-            return qs.filter(
-                report__author=user,
-                is_internal=False,
-            )
+            queryset = queryset.filter(is_internal=False)
 
-        return Comment.objects.none()
-
-    def _is_privileged(self, user):
-        return (
-            user.role == "ADMIN"
-            or user.is_superuser
-            or getattr(user, "is_supervisor", False)
-        )
+        return queryset
 
     def _check_comment_ownership(self, comment):
         user = self.request.user
 
-        if self._is_privileged(user):
+        if is_admin_user(user):
             return
 
         if comment.author_id != user.id:
@@ -74,58 +59,80 @@ class CommentViewSet(viewsets.ModelViewSet):
             False,
         )
 
-        if self._is_privileged(user):
-            pass
-
-        elif user.role == "RESIDENT":
-            if report.author_id != user.id:
-                raise PermissionDenied(
-                    "You can only comment on your own reports."
-                )
-
-            if is_internal:
-                raise PermissionDenied(
-                    "Residents cannot create internal comments."
-                )
-
-        elif user.role == "STAFF":
-            department_ids = user.memberships.values_list(
-                "department_id",
-                flat=True,
-            )
-
-            has_department_access = (
-                report.department_id in department_ids
-            )
-            is_assigned = report.assignee_id == user.id
-
-            if not has_department_access and not is_assigned:
-                raise PermissionDenied(
-                    "You cannot comment on this report."
-                )
-
-        else:
+        if not can_access_report(user, report):
             raise PermissionDenied(
-                "You do not have permission to create comments."
+                "You cannot comment on this report."
             )
 
-        comment = serializer.save(author=user)
-
-        if not comment.is_internal and report.author_id != user.id:
-            create_notification(
-                recipient=report.author,
-                title=(
-                    "Новый комментарий к обращению "
-                    f"{report.public_number}"
-                ),
-                message=comment.body[:200],
-                report=report,
+        if user.role == "RESIDENT" and is_internal:
+            raise PermissionDenied(
+                "Residents cannot create internal comments."
             )
+
+        with transaction.atomic():
+            comment = serializer.save(author=user)
+
+            log_audit_event(
+                actor=user,
+                action="COMMENT_CREATED",
+                target_type="Comment",
+                target_id=comment.id,
+                metadata={
+                    "report_id": report.id,
+                    "is_internal": comment.is_internal,
+                },
+            )
+
+            if (
+                not comment.is_internal
+                and report.author_id != user.id
+            ):
+                create_notification(
+                    recipient=report.author,
+                    title=(
+                        "Новый комментарий к обращению "
+                        f"{report.public_number}"
+                    ),
+                    message=comment.body[:200],
+                    report=report,
+                    event_type="COMMENT_CREATED",
+                )
 
     def perform_update(self, serializer):
-        self._check_comment_ownership(serializer.instance)
-        serializer.save()
+        comment = serializer.instance
+        self._check_comment_ownership(comment)
+
+        previous_body = comment.body
+
+        with transaction.atomic():
+            updated_comment = serializer.save()
+
+            log_audit_event(
+                actor=self.request.user,
+                action="COMMENT_UPDATED",
+                target_type="Comment",
+                target_id=updated_comment.id,
+                metadata={
+                    "report_id": updated_comment.report_id,
+                    "previous_body": previous_body[:200],
+                    "new_body": updated_comment.body[:200],
+                },
+            )
 
     def perform_destroy(self, instance):
         self._check_comment_ownership(instance)
-        instance.delete()
+
+        with transaction.atomic():
+            log_audit_event(
+                actor=self.request.user,
+                action="COMMENT_DELETED",
+                target_type="Comment",
+                target_id=instance.id,
+                metadata={
+                    "report_id": instance.report_id,
+                    "is_internal": instance.is_internal,
+                    "body": instance.body[:200],
+                },
+            )
+
+            instance.delete()

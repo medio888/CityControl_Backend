@@ -1,11 +1,17 @@
-﻿
-from django.db.models import Q
+from django.db import transaction
+from django.http import FileResponse, Http404
 from rest_framework import mixins, parsers, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 
+from apps.analytics.services import log_audit_event
 from apps.attachments.models import Attachment
 from apps.attachments.serializers import AttachmentSerializer
 from common.permissions import IsVerifiedResidentOrStaff
+from common.services.report_access import (
+    can_access_report,
+    get_visible_reports_queryset,
+)
 
 
 class AttachmentViewSet(
@@ -24,56 +30,24 @@ class AttachmentViewSet(
     ]
     filterset_fields = ["report", "is_internal"]
 
-    def _is_privileged(self, user):
-        return (
-            user.role == "ADMIN"
-            or user.is_superuser
-            or getattr(user, "is_supervisor", False)
-        )
-
-    def _staff_has_report_access(self, user, report):
-        department_ids = user.memberships.values_list(
-            "department_id",
-            flat=True,
-        )
-
-        return (
-            report.assignee_id == user.id
-            or report.department_id in department_ids
-        )
-
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return Attachment.objects.none()
 
         user = self.request.user
+        reports = get_visible_reports_queryset(user)
 
-        qs = Attachment.objects.select_related(
+        queryset = Attachment.objects.select_related(
             "report",
             "uploaded_by",
+        ).filter(
+            report__in=reports,
         )
 
-        if self._is_privileged(user):
-            return qs
-
-        if user.role == "STAFF":
-            department_ids = user.memberships.values_list(
-                "department_id",
-                flat=True,
-            )
-
-            return qs.filter(
-                Q(report__department_id__in=department_ids)
-                | Q(report__assignee=user)
-            ).distinct()
-
         if user.role == "RESIDENT":
-            return qs.filter(
-                report__author=user,
-                is_internal=False,
-            )
+            queryset = queryset.filter(is_internal=False)
 
-        return Attachment.objects.none()
+        return queryset
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -83,29 +57,64 @@ class AttachmentViewSet(
             False,
         )
 
-        if self._is_privileged(user):
-            pass
-
-        elif user.role == "RESIDENT":
-            if report.author_id != user.id:
-                raise PermissionDenied(
-                    "You can only upload files to your own reports."
-                )
-
-            if is_internal:
-                raise PermissionDenied(
-                    "Residents cannot upload internal attachments."
-                )
-
-        elif user.role == "STAFF":
-            if not self._staff_has_report_access(user, report):
-                raise PermissionDenied(
-                    "You cannot upload files to this report."
-                )
-
-        else:
+        if not can_access_report(user, report):
             raise PermissionDenied(
-                "You do not have permission to upload attachments."
+                "You cannot upload files to this report."
             )
 
-        serializer.save(uploaded_by=user)
+        if user.role == "RESIDENT" and is_internal:
+            raise PermissionDenied(
+                "Residents cannot upload internal attachments."
+            )
+
+        with transaction.atomic():
+            attachment = serializer.save(uploaded_by=user)
+
+            log_audit_event(
+                actor=user,
+                action="ATTACHMENT_UPLOADED",
+                target_type="Attachment",
+                target_id=attachment.id,
+                metadata={
+                    "report_id": report.id,
+                    "original_name": attachment.original_name,
+                    "content_type": attachment.content_type,
+                    "size_bytes": attachment.size_bytes,
+                    "is_internal": attachment.is_internal,
+                },
+            )
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="download",
+    )
+    def download(self, request, pk=None):
+        attachment = self.get_object()
+
+        try:
+            file_handle = attachment.file.open("rb")
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise Http404("Attachment file is unavailable.") from exc
+
+        log_audit_event(
+            actor=request.user,
+            action="ATTACHMENT_DOWNLOADED",
+            target_type="Attachment",
+            target_id=attachment.id,
+            metadata={
+                "report_id": attachment.report_id,
+                "original_name": attachment.original_name,
+            },
+        )
+
+        response = FileResponse(
+            file_handle,
+            as_attachment=True,
+            filename=attachment.original_name,
+            content_type="application/octet-stream",
+        )
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, no-store"
+
+        return response

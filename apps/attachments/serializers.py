@@ -1,8 +1,7 @@
-﻿
-import mimetypes
-import os
+﻿import os
 
 from django.conf import settings
+from django.urls import reverse
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
@@ -14,6 +13,8 @@ class AttachmentSerializer(serializers.ModelSerializer):
         source="uploaded_by.email",
         read_only=True,
     )
+    file = serializers.FileField(write_only=True)
+    download_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Attachment
@@ -23,6 +24,7 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "uploaded_by",
             "uploaded_by_email",
             "file",
+            "download_url",
             "original_name",
             "content_type",
             "size_bytes",
@@ -33,11 +35,25 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "id",
             "uploaded_by",
             "uploaded_by_email",
+            "download_url",
             "original_name",
             "content_type",
             "size_bytes",
             "created_at",
         ]
+
+    def get_download_url(self, obj):
+        request = self.context.get("request")
+
+        url = reverse(
+            "attachment-download",
+            kwargs={"pk": obj.pk},
+        )
+
+        if request is not None:
+            return request.build_absolute_uri(url)
+
+        return url
 
     def validate_file(self, uploaded_file):
         max_size = getattr(
@@ -72,10 +88,11 @@ class AttachmentSerializer(serializers.ModelSerializer):
             }
 
             try:
-                image = Image.open(uploaded_file)
-                image.verify()
+                with Image.open(uploaded_file) as image:
+                    detected_format = image.format
+                    image.verify()
 
-                if image.format != expected_formats[ext]:
+                if detected_format != expected_formats[ext]:
                     raise serializers.ValidationError(
                         "Image content does not match its extension."
                     )
@@ -105,12 +122,18 @@ class AttachmentSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         uploaded_file = validated_data["file"]
+        extension = os.path.splitext(uploaded_file.name)[1].lower()
+
+        content_types = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".pdf": "application/pdf",
+        }
 
         validated_data["original_name"] = uploaded_file.name
-        validated_data["content_type"] = (
-            mimetypes.guess_type(uploaded_file.name)[0]
-            or "application/octet-stream"
-        )
+        validated_data["content_type"] = content_types[extension]
         validated_data["size_bytes"] = uploaded_file.size
 
         return super().create(validated_data)

@@ -1,14 +1,21 @@
-﻿from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model
 from django.db.models import Q
+from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.organizations.models import Department
-from apps.reports.models import AssignmentHistory, Category, Report, ReportStatus
+from apps.reports.models import (
+    AssignmentHistory,
+    Category,
+    Report,
+    ReportStatus,
+)
 from apps.reports.serializers import (
     AssignmentHistorySerializer,
     AssignReportSerializer,
@@ -17,6 +24,7 @@ from apps.reports.serializers import (
     ReportSerializer,
 )
 from apps.reports.services.workflow import (
+    UNSET,
     assign_report,
     change_report_status,
     create_report,
@@ -31,14 +39,57 @@ User = get_user_model()
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
-    queryset = Category.objects.select_related("default_department").all()
+    queryset = Category.objects.select_related(
+        "default_department",
+        "default_department__organization",
+    ).all()
+
     serializer_class = CategorySerializer
-    filterset_fields = ["is_active", "default_department"]
-    search_fields = ["name", "slug"]
+
+    filter_backends = [
+        DjangoFilterBackend,
+        SearchFilter,
+        OrderingFilter,
+    ]
+
+    filterset_fields = [
+        "is_active",
+        "default_department",
+    ]
+
+    search_fields = [
+        "name",
+        "slug",
+        "description",
+    ]
+
+    ordering_fields = [
+        "name",
+        "sla_hours",
+    ]
+
+    ordering = ["name"]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+
+        if (
+            self.request.user.role != "ADMIN"
+            and not self.request.user.is_superuser
+        ):
+            queryset = queryset.filter(is_active=True)
+
+        return queryset
 
     def get_permissions(self):
-        if self.action in ("create", "update", "partial_update", "destroy"):
+        if self.action in (
+            "create",
+            "update",
+            "partial_update",
+            "destroy",
+        ):
             return [IsAdminRole()]
+
         return [IsAuthenticated()]
 
 
@@ -46,9 +97,44 @@ class ReportViewSet(viewsets.ModelViewSet):
     queryset = Report.objects.none()
     serializer_class = ReportSerializer
     permission_classes = [IsVerifiedResidentOrStaff]
-    filterset_fields = ["status", "category", "department", "assignee"]
-    search_fields = ["public_number", "title", "description", "address"]
-    ordering_fields = ["created_at", "updated_at", "due_at", "status"]
+
+    http_method_names = [
+        "get",
+        "post",
+        "put",
+        "patch",
+        "head",
+        "options",
+    ]
+
+    filter_backends = [
+        DjangoFilterBackend,
+        SearchFilter,
+        OrderingFilter,
+    ]
+
+    filterset_fields = [
+        "status",
+        "category",
+        "department",
+        "assignee",
+    ]
+
+    search_fields = [
+        "public_number",
+        "title",
+        "description",
+        "address",
+    ]
+
+    ordering_fields = [
+        "created_at",
+        "updated_at",
+        "due_at",
+        "status",
+    ]
+
+    ordering = ["-created_at"]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
@@ -56,63 +142,156 @@ class ReportViewSet(viewsets.ModelViewSet):
 
         user = self.request.user
 
-        qs = Report.objects.select_related(
+        queryset = Report.objects.select_related(
             "author",
             "category",
             "department",
+            "department__organization",
             "assignee",
-        ).prefetch_related("status_history")
+        ).prefetch_related(
+            "status_history",
+        )
 
         if (
             user.role == "ADMIN"
             or user.is_superuser
-            or getattr(user, "is_supervisor", False)
         ):
-            return qs
+            return queryset
 
         if user.role == "STAFF":
-            dept_ids = user.memberships.values_list(
-                "department_id",
-                flat=True,
+            memberships = user.memberships.select_related(
+                "department",
             )
-            return qs.filter(
-                Q(department_id__in=dept_ids)
-                | Q(assignee=user)
-                | Q(department__isnull=True)
-            ).distinct()
 
-        return qs.filter(author=user)
+            department_ids = list(
+                memberships.values_list(
+                    "department_id",
+                    flat=True,
+                )
+            )
+
+            is_department_head = memberships.filter(
+                is_head=True,
+            ).exists()
+
+            visibility = (
+                Q(department_id__in=department_ids)
+                | Q(assignee=user)
+            )
+
+            if is_department_head:
+                visibility |= Q(department__isnull=True)
+
+            return queryset.filter(visibility).distinct()
+
+        return queryset.filter(author=user)
 
     def perform_create(self, serializer):
         report = create_report(
             self.request.user,
             serializer.validated_data,
         )
+
         serializer.instance = report
+
+    def update(self, request, *args, **kwargs):
+        report = self.get_object()
+        user = request.user
+
+        if user.role == "ADMIN" or user.is_superuser:
+            return super().update(request, *args, **kwargs)
+
+        if user.role != "RESIDENT":
+            raise PermissionDenied(
+                "Staff members cannot edit reports through this endpoint."
+            )
+
+        if report.author_id != user.id:
+            raise PermissionDenied(
+                "You can only edit your own reports."
+            )
+
+        editable_statuses = {
+            ReportStatus.NEW,
+            ReportStatus.UNDER_REVIEW,
+            ReportStatus.NEEDS_INFO,
+            ReportStatus.ASSIGNED,
+        }
+
+        if report.status not in editable_statuses:
+            raise PermissionDenied(
+                "This report can no longer be edited."
+            )
+
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        kwargs["partial"] = True
+        return self.update(request, *args, **kwargs)
 
     @extend_schema(
         request=ChangeStatusSerializer,
         responses={200: ReportSerializer},
     )
-    @action(detail=True, methods=["post"], url_path="status")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="status",
+    )
     def set_status(self, request, pk=None):
         report = self.get_object()
 
-        serializer = ChangeStatusSerializer(data=request.data)
+        serializer = ChangeStatusSerializer(
+            data=request.data,
+        )
+
         serializer.is_valid(raise_exception=True)
 
         new_status = serializer.validated_data["status"]
         user = request.user
 
         if user.role == "RESIDENT":
-            allowed_resident = {
-                (ReportStatus.NEEDS_INFO, ReportStatus.UNDER_REVIEW),
-                (ReportStatus.RESOLVED, ReportStatus.CLOSED),
+            allowed_resident_transitions = {
+                (
+                    ReportStatus.NEEDS_INFO,
+                    ReportStatus.UNDER_REVIEW,
+                ),
+                (
+                    ReportStatus.RESOLVED,
+                    ReportStatus.CLOSED,
+                ),
             }
 
-            if (report.status, new_status) not in allowed_resident:
+            if (
+                report.author_id != user.id
+                or (
+                    report.status,
+                    new_status,
+                ) not in allowed_resident_transitions
+            ):
                 raise PermissionDenied(
                     "Residents cannot perform this status transition."
+                )
+
+        elif user.role == "STAFF":
+            if report.department_id is None:
+                is_head = user.memberships.filter(
+                    is_head=True,
+                ).exists()
+
+                if not is_head:
+                    raise PermissionDenied(
+                        "Only department heads can process unassigned reports."
+                    )
+
+            elif not (
+                user.memberships.filter(
+                    department_id=report.department_id,
+                ).exists()
+                or report.assignee_id == user.id
+            ):
+                raise PermissionDenied(
+                    "You cannot change this report's status."
                 )
 
         try:
@@ -120,15 +299,13 @@ class ReportViewSet(viewsets.ModelViewSet):
                 report=report,
                 actor=user,
                 new_status=new_status,
-                comment=serializer.validated_data.get("comment", ""),
-                rejection_reason=serializer.validated_data.get(
-                    "rejection_reason",
-                    "",
-                ),
-                resolution_note=serializer.validated_data.get(
-                    "resolution_note",
-                    "",
-                ),
+                comment=serializer.validated_data["comment"],
+                rejection_reason=serializer.validated_data[
+                    "rejection_reason"
+                ],
+                resolution_note=serializer.validated_data[
+                    "resolution_note"
+                ],
             )
         except ValueError as exc:
             return Response(
@@ -136,7 +313,9 @@ class ReportViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        return Response(ReportSerializer(updated).data)
+        return Response(
+            ReportSerializer(updated).data,
+        )
 
     @extend_schema(
         request=AssignReportSerializer,
@@ -150,44 +329,116 @@ class ReportViewSet(viewsets.ModelViewSet):
     )
     def assign(self, request, pk=None):
         report = self.get_object()
+        user = request.user
 
-        serializer = AssignReportSerializer(data=request.data)
+        serializer = AssignReportSerializer(
+            data=request.data,
+        )
+
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
 
-        dept_id = serializer.validated_data.get("department")
-        assignee_id = serializer.validated_data.get("assignee")
+        department = UNSET
+        assignee = UNSET
 
-        department = (
-            Department.objects.filter(id=dept_id).first()
-            if dept_id
-            else None
+        if "department" in data:
+            department_id = data["department"]
+
+            if department_id is None:
+                department = None
+            else:
+                department = Department.objects.filter(
+                    pk=department_id,
+                ).select_related(
+                    "organization",
+                ).first()
+
+                if department is None:
+                    return Response(
+                        {"error": "Department not found."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                if (
+                    not department.is_active
+                    or not department.organization.is_active
+                ):
+                    return Response(
+                        {"error": "Department is inactive."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        if "assignee" in data:
+            assignee_id = data["assignee"]
+
+            if assignee_id is None:
+                assignee = None
+            else:
+                assignee = User.objects.filter(
+                    pk=assignee_id,
+                ).first()
+
+                if assignee is None:
+                    return Response(
+                        {"error": "Assignee user not found."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        effective_department = (
+            department
+            if department is not UNSET
+            else report.department
         )
 
-        if dept_id and not department:
-            return Response(
-                {"error": "Department not found."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if user.role == "STAFF":
+            if department is None and department is not UNSET:
+                raise PermissionDenied(
+                    "Staff members cannot remove a report from its department."
+                )
 
-        assignee = (
-            User.objects.filter(id=assignee_id).first()
-            if assignee_id
-            else None
+            if effective_department is not None and not user.memberships.filter(
+                department=effective_department,
+            ).exists():
+                raise PermissionDenied(
+                    "You can only assign reports to your departments."
+                )
+
+        effective_assignee = (
+            assignee
+            if assignee is not UNSET
+            else report.assignee
         )
 
-        if assignee_id and not assignee:
-            return Response(
-                {"error": "Assignee user not found."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if effective_assignee is not None:
+            if effective_department is None:
+                return Response(
+                    {
+                        "error": (
+                            "An assignee requires a selected department."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if not effective_assignee.memberships.filter(
+                department=effective_department,
+            ).exists():
+                return Response(
+                    {
+                        "error": (
+                            "Assignee must belong to the selected department."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         try:
             updated = assign_report(
                 report=report,
-                actor=request.user,
+                actor=user,
                 department=department,
                 assignee=assignee,
-                note=serializer.validated_data.get("note", ""),
+                note=data.get("note", ""),
             )
         except ValueError as exc:
             return Response(
@@ -195,16 +446,65 @@ class ReportViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        return Response(ReportSerializer(updated).data)
+        return Response(
+            ReportSerializer(updated).data,
+        )
 
 
 class AssignmentHistoryListView(generics.ListAPIView):
     serializer_class = AssignmentHistorySerializer
     permission_classes = [IsStaffOrAdmin]
-    filterset_fields = ["report", "department", "assignee"]
-    queryset = AssignmentHistory.objects.select_related(
+
+    filter_backends = [
+        DjangoFilterBackend,
+        OrderingFilter,
+    ]
+
+    filterset_fields = [
         "report",
         "department",
         "assignee",
-        "assigned_by",
-    ).all()
+    ]
+
+    ordering_fields = [
+        "created_at",
+    ]
+
+    ordering = ["-created_at"]
+
+    def get_queryset(self):
+        user = self.request.user
+
+        queryset = AssignmentHistory.objects.select_related(
+            "report",
+            "department",
+            "assignee",
+            "assigned_by",
+        )
+
+        if (
+            user.role == "ADMIN"
+            or user.is_superuser
+        ):
+            return queryset.all()
+
+        department_ids = list(
+            user.memberships.values_list(
+                "department_id",
+                flat=True,
+            )
+        )
+
+        is_department_head = user.memberships.filter(
+            is_head=True,
+        ).exists()
+
+        visibility = (
+            Q(report__department_id__in=department_ids)
+            | Q(report__assignee=user)
+        )
+
+        if is_department_head:
+            visibility |= Q(report__department__isnull=True)
+
+        return queryset.filter(visibility).distinct()

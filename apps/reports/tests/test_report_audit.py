@@ -2,7 +2,11 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 
 from apps.analytics.models import AuditLog
-from apps.organizations.models import Department, Organization
+from apps.organizations.models import (
+    Department,
+    Organization,
+    StaffMembership,
+)
 from apps.reports.models import Category, ReportStatus
 from apps.reports.services.workflow import (
     assign_report,
@@ -38,6 +42,12 @@ class ReportAuditTests(TestCase):
             organization=self.organization,
             name="Road Department",
             code="ROAD",
+        )
+
+        StaffMembership.objects.create(
+            user=self.staff,
+            department=self.department,
+            position="Road Department Specialist",
         )
 
         self.category = Category.objects.create(
@@ -126,8 +136,10 @@ class ReportAuditTests(TestCase):
         self.assertEqual(
             log.metadata,
             {
-                "department_id": self.department.id,
-                "assignee_id": self.staff.id,
+                "old_department_id": self.department.id,
+                "new_department_id": self.department.id,
+                "old_assignee_id": None,
+                "new_assignee_id": self.staff.id,
             },
         )
 

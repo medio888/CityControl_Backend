@@ -1,4 +1,4 @@
-﻿from django.db.models import Count, Q
+﻿from django.db.models import Count
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import generics, serializers
@@ -7,8 +7,9 @@ from rest_framework.views import APIView
 
 from apps.analytics.models import AuditLog
 from apps.analytics.serializers import AuditLogSerializer
-from apps.reports.models import Report, ReportStatus
+from apps.reports.models import ReportStatus
 from common.permissions import IsAdminRole, IsStaffOrAdmin
+from common.services.report_access import get_visible_reports_queryset
 
 
 class AnalyticsSummaryView(APIView):
@@ -37,47 +38,35 @@ class AnalyticsSummaryView(APIView):
         summary="Get reports analytics summary",
     )
     def get(self, request):
-        user = request.user
-        qs = Report.objects.all()
-
-        if not (
-            user.role == "ADMIN"
-            or user.is_superuser
-            or getattr(user, "is_supervisor", False)
-        ):
-            dept_ids = user.memberships.values_list(
-                "department_id",
-                flat=True,
-            )
-            qs = qs.filter(
-                Q(department_id__in=dept_ids) | Q(assignee=user)
-            ).distinct()
+        queryset = get_visible_reports_queryset(request.user)
 
         now = timezone.now()
-        total = qs.count()
+        total = queryset.count()
 
-        overdue_active = qs.exclude(
+        overdue_active = queryset.exclude(
             status__in=[
                 ReportStatus.RESOLVED,
                 ReportStatus.REJECTED,
                 ReportStatus.CLOSED,
             ]
-        ).filter(due_at__lt=now).count()
+        ).filter(
+            due_at__lt=now,
+        ).count()
 
         by_status = list(
-            qs.values("status")
+            queryset.values("status")
             .annotate(count=Count("id"))
             .order_by("status")
         )
 
         by_category = list(
-            qs.values("category__id", "category__name")
+            queryset.values("category__id", "category__name")
             .annotate(count=Count("id"))
             .order_by("-count")
         )
 
         by_department = list(
-            qs.values("department__id", "department__name")
+            queryset.values("department__id", "department__name")
             .annotate(count=Count("id"))
             .order_by("-count")
         )
